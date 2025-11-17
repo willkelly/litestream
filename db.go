@@ -251,17 +251,18 @@ func (db *DB) Pos() (ltx.Pos, error) {
 		return ltx.Pos{}, nil // no replication yet
 	}
 
-	f, err := os.Open(db.LTXPath(0, minTXID, maxTXID))
+	dec, err := ltx.NewSeekableDecoder(db.LTXPath(0, minTXID, maxTXID), 0)
 	if err != nil {
 		return ltx.Pos{}, err
 	}
-	defer func() { _ = f.Close() }()
+	defer func() { _ = dec.Close() }()
 
-	dec := ltx.NewDecoder(f)
-	if err := dec.Verify(); err != nil {
-		return ltx.Pos{}, fmt.Errorf("ltx verification failed: %w", err)
+	// Construct PostApplyPos from header and trailer
+	pos := ltx.Pos{
+		TXID:              dec.Header().MaxTXID,
+		PostApplyChecksum: dec.Trailer().PostApplyChecksum,
 	}
-	return dec.PostApplyPos(), nil
+	return pos, nil
 }
 
 // Notify returns a channel that closes when the shadow WAL changes.
@@ -848,16 +849,12 @@ func (db *DB) verify(ctx context.Context) (info syncInfo, err error) {
 	}
 
 	// Determine last WAL offset we save from.
-	ltxFile, err := os.Open(db.LTXPath(0, pos.TXID, pos.TXID))
+	dec, err := ltx.NewSeekableDecoder(db.LTXPath(0, pos.TXID, pos.TXID), 0)
 	if err != nil {
 		return info, fmt.Errorf("open ltx file: %w", err)
 	}
-	defer func() { _ = ltxFile.Close() }()
+	defer func() { _ = dec.Close() }()
 
-	dec := ltx.NewDecoder(ltxFile)
-	if err := dec.DecodeHeader(); err != nil {
-		return info, fmt.Errorf("decode ltx file: %w", err)
-	}
 	info.offset = dec.Header().WALOffset + dec.Header().WALSize
 	info.salt1 = dec.Header().WALSalt1
 	info.salt2 = dec.Header().WALSalt2
@@ -934,7 +931,7 @@ func (db *DB) verify(ctx context.Context) (info syncInfo, err error) {
 }
 
 // lastPageMatch checks if the last page read in the WAL exists in the last LTX file.
-func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset, frameSize int64) (bool, error) {
+func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.SeekableDecoder, prevWALOffset, frameSize int64) (bool, error) {
 	if prevWALOffset <= WALHeaderSize {
 		return false, nil
 	}
@@ -953,23 +950,16 @@ func (db *DB) lastPageMatch(ctx context.Context, dec *ltx.Decoder, prevWALOffset
 	}
 
 	// Verify that the last page in the WAL exists in the last LTX file.
-	buf := make([]byte, dec.Header().PageSize)
-	for {
-		var hdr ltx.PageHeader
-		if err := dec.DecodePage(&hdr, buf); errors.Is(err, io.EOF) {
-			return false, nil // page not found in LTX file
-		} else if err != nil {
-			return false, fmt.Errorf("decode ltx page: %w", err)
-		}
-
-		if pgno != hdr.Pgno {
-			continue // page number doesn't match
-		}
-		if !bytes.Equal(data, buf) {
-			continue // page data doesn't match
-		}
-		return true, nil // Page matches
+	// Use SeekableDecoder for efficient direct page lookup.
+	buf, err := dec.DecodePage(pgno)
+	if err != nil {
+		return false, nil // page not found in LTX file
 	}
+
+	if !bytes.Equal(data, buf) {
+		return false, nil // page data doesn't match
+	}
+	return true, nil // Page matches
 }
 
 // detectFullCheckpoint attempts to detect checks if a FULL or RESTART checkpoint

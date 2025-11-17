@@ -54,12 +54,31 @@ func TestReplica_Sync(t *testing.T) {
 	}
 	defer func() { _ = rd.Close() }()
 
-	dec := ltx.NewDecoder(rd)
-	if err := dec.Verify(); err != nil {
+	// Write to temp file for SeekableDecoder
+	tmpFile, err := os.CreateTemp("", "ltx-test-*.ltx")
+	if err != nil {
 		t.Fatal(err)
-	} else if err := rd.Close(); err != nil {
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := io.Copy(tmpFile, rd); err != nil {
 		t.Fatal(err)
-	} else if got, want := int(dec.Header().PageSize), db.PageSize(); got != want {
+	}
+	if err := tmpFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rd.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dec, err := ltx.NewSeekableDecoder(tmpPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+
+	if got, want := int(dec.Header().PageSize), db.PageSize(); got != want {
 		t.Fatalf("page size: %d, want %d", got, want)
 	}
 

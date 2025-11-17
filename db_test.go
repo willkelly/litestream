@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/crc64"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -545,8 +546,32 @@ func TestDB_Snapshot(t *testing.T) {
 	}
 	defer rc.Close()
 
+	// Write to temp file for SeekableDecoder
+	tmpFile, err := os.CreateTemp("", "ltx-test-*.ltx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := io.Copy(tmpFile, rc); err != nil {
+		t.Fatal(err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dec, err := ltx.NewSeekableDecoder(tmpPath, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+
 	h := crc64.New(crc64.MakeTable(crc64.ISO))
-	if err := ltx.NewDecoder(rc).DecodeDatabaseTo(h); err != nil {
+	if err := litestream.DecodeDatabaseToWithSeekable(dec, h); err != nil {
 		t.Fatal(err)
 	} else if got, want := h.Sum64(), chksum0; got != want {
 		t.Fatal("snapshot checksum mismatch")

@@ -458,42 +458,101 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 		return fmt.Errorf("create parent directory: %w", err)
 	}
 
-	// Output to temp file & atomically rename.
+	// Output to temp files & atomically rename.
 	tmpOutputPath := opt.OutputPath + ".tmp"
+	tmpLTXPath := tmpOutputPath + ".ltx"
 	r.Logger().Debug("compacting into database", "path", tmpOutputPath, "n", len(rdrs))
 
-	f, err := os.Create(tmpOutputPath)
+	// First, compact to a temporary LTX file
+	ltxFile, err := os.Create(tmpLTXPath)
+	if err != nil {
+		return fmt.Errorf("create temp ltx file: %w", err)
+	}
+	defer func() {
+		_ = ltxFile.Close()
+		_ = os.Remove(tmpLTXPath)
+	}()
+
+	c, err := ltx.NewCompactor(ltxFile, rdrs)
+	if err != nil {
+		return fmt.Errorf("new ltx compactor: %w", err)
+	}
+	c.HeaderFlags = ltx.HeaderFlagNoChecksum
+	if err := c.Compact(ctx); err != nil {
+		return fmt.Errorf("compact: %w", err)
+	}
+	if err := ltxFile.Close(); err != nil {
+		return fmt.Errorf("close ltx file: %w", err)
+	}
+
+	// Now use SeekableDecoder for parallel decoding
+	dec, err := ltx.NewSeekableDecoder(tmpLTXPath, 0)
+	if err != nil {
+		return fmt.Errorf("new seekable decoder: %w", err)
+	}
+	defer dec.Close()
+
+	// Decode database using SeekableDecoder
+	dbFile, err := os.Create(tmpOutputPath)
 	if err != nil {
 		return fmt.Errorf("create temp database path: %w", err)
 	}
-	defer func() { _ = f.Close() }()
+	defer func() { _ = dbFile.Close() }()
 
-	pr, pw := io.Pipe()
-
-	go func() {
-		c, err := ltx.NewCompactor(pw, rdrs)
-		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new ltx compactor: %w", err))
-			return
-		}
-		c.HeaderFlags = ltx.HeaderFlagNoChecksum
-		_ = pw.CloseWithError(c.Compact(ctx))
-	}()
-
-	dec := ltx.NewDecoder(pr)
-	if err := dec.DecodeDatabaseTo(f); err != nil {
+	if err := DecodeDatabaseToWithSeekable(dec, dbFile); err != nil {
 		return fmt.Errorf("decode database: %w", err)
 	}
 
-	if err := f.Sync(); err != nil {
+	if err := dbFile.Sync(); err != nil {
 		return err
-	} else if err := f.Close(); err != nil {
+	} else if err := dbFile.Close(); err != nil {
 		return err
 	}
 
 	// Copy file to final location.
 	r.Logger().Debug("renaming database from temporary location")
 	return os.Rename(tmpOutputPath, opt.OutputPath)
+}
+
+// DecodeDatabaseToWithSeekable decodes an LTX snapshot to a SQLite database file
+// using SeekableDecoder for parallel page access.
+func DecodeDatabaseToWithSeekable(dec *ltx.SeekableDecoder, w io.Writer) error {
+	hdr := dec.Header()
+	if !hdr.IsSnapshot() {
+		return fmt.Errorf("cannot decode non-snapshot LTX file to SQLite database")
+	}
+
+	lockPgno := hdr.LockPgno()
+	pageSize := int(hdr.PageSize)
+	emptyPage := make([]byte, pageSize)
+
+	// Decode all pages in parallel using SeekableDecoder
+	allPages, err := dec.DecodeAllPages()
+	if err != nil {
+		return fmt.Errorf("decode all pages: %w", err)
+	}
+
+	// Write pages sequentially to the database file
+	for pgno := uint32(1); pgno <= hdr.Commit; pgno++ {
+		var data []byte
+		if pgno == lockPgno {
+			// Write empty page for lock page
+			data = emptyPage
+		} else {
+			// Get the decoded page
+			pageData, ok := allPages[pgno]
+			if !ok {
+				return fmt.Errorf("page %d not found in decoded pages", pgno)
+			}
+			data = pageData
+		}
+
+		if _, err := w.Write(data); err != nil {
+			return fmt.Errorf("write page %d: %w", pgno, err)
+		}
+	}
+
+	return nil
 }
 
 // CalcRestorePlan returns a list of storage paths to restore a snapshot at the given TXID.

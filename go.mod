@@ -1,6 +1,6 @@
 module github.com/benbjohnson/litestream
 
-go 1.24
+go 1.24.0
 
 toolchain go1.24.3
 
@@ -119,3 +119,5 @@ require (
 	google.golang.org/grpc v1.60.1 // indirect
 	google.golang.org/protobuf v1.31.0 // indirect
 )
+
+replace github.com/superfly/ltx => ../ltx

@@ -234,10 +234,27 @@ func (c *delayedReplicaClient) waitForAvailability() {
 // buildPartialSnapshot returns a valid LTX snapshot that only includes the
 // first portion of pages from data.
 func buildPartialSnapshot(data []byte) ([]byte, error) {
-	dec := ltx.NewDecoder(bytes.NewReader(data))
-	if err := dec.DecodeHeader(); err != nil {
+	// Write data to temp file for SeekableDecoder
+	tmpFile, err := os.CreateTemp("", "ltx-partial-*.ltx")
+	if err != nil {
 		return nil, err
 	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmpFile.Write(data); err != nil {
+		return nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
+	}
+
+	dec, err := ltx.NewSeekableDecoder(tmpPath, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+
 	hdr := dec.Header()
 
 	buf := new(bytes.Buffer)
@@ -254,12 +271,20 @@ func buildPartialSnapshot(data []byte) ([]byte, error) {
 	if maxPages < 1 {
 		maxPages = 1
 	}
-	var page ltx.PageHeader
-	pageBuf := make([]byte, hdr.PageSize)
-	for i := 0; i < maxPages; i++ {
-		if err := dec.DecodePage(&page, pageBuf); err != nil {
-			return nil, err
+
+	// Get all pages from SeekableDecoder
+	allPages, err := dec.DecodeAllPages()
+	if err != nil {
+		return nil, err
+	}
+
+	// Encode a subset of pages
+	for pgno := uint32(1); pgno <= uint32(maxPages) && pgno <= hdr.Commit; pgno++ {
+		pageBuf, ok := allPages[pgno]
+		if !ok {
+			continue
 		}
+		page := ltx.PageHeader{Pgno: pgno}
 		if err := enc.EncodePage(page, pageBuf); err != nil {
 			return nil, err
 		}
