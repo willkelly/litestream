@@ -181,7 +181,7 @@ Arguments:
 
 	-parallelism NUM
 	    Determines the number of WAL files downloaded in parallel.
-	    Defaults to `+strconv.Itoa(litestream.DefaultRestoreParallelism)+`.
+	    Defaults to NumCPU/4 (currently `+strconv.Itoa(litestream.DefaultRestoreParallelism())+`).
 
 
 Examples:

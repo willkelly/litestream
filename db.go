@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1856,8 +1857,15 @@ func (db *DB) MaxLTXFileInfo(ctx context.Context, level int) (ltx.FileInfo, erro
 	return remoteInfo, nil
 }
 
-// DefaultRestoreParallelism is the default parallelism when downloading WAL files.
-const DefaultRestoreParallelism = 8
+// DefaultRestoreParallelism returns the default parallelism when downloading WAL files.
+// It returns the number of CPU cores divided by 4, with a minimum of 1.
+func DefaultRestoreParallelism() int {
+	parallelism := runtime.NumCPU() / 4
+	if parallelism < 1 {
+		parallelism = 1
+	}
+	return parallelism
+}
 
 // RestoreOptions represents options for DB.Restore().
 type RestoreOptions struct {
@@ -1880,7 +1888,7 @@ type RestoreOptions struct {
 // NewRestoreOptions returns a new instance of RestoreOptions with defaults.
 func NewRestoreOptions() RestoreOptions {
 	return RestoreOptions{
-		Parallelism: DefaultRestoreParallelism,
+		Parallelism: DefaultRestoreParallelism(),
 	}
 }
 

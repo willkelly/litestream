@@ -439,7 +439,7 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 	// Download files in parallel using the specified parallelism
 	parallelism := opt.Parallelism
 	if parallelism <= 0 {
-		parallelism = DefaultRestoreParallelism
+		parallelism = DefaultRestoreParallelism()
 	}
 
 	type downloadResult struct {
