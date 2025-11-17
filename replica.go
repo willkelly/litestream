@@ -425,24 +425,87 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 
 	r.Logger().Debug("restore plan", "n", len(infos), "txid", infos[len(infos)-1].MaxTXID, "timestamp", infos[len(infos)-1].CreatedAt)
 
-	rdrs := make([]io.Reader, 0, len(infos))
+	rdrs := make([]io.Reader, len(infos))
 	defer func() {
 		for _, rd := range rdrs {
-			if closer, ok := rd.(io.Closer); ok {
-				_ = closer.Close()
+			if rd != nil {
+				if closer, ok := rd.(io.Closer); ok {
+					_ = closer.Close()
+				}
 			}
 		}
 	}()
 
-	for _, info := range infos {
-		r.Logger().Debug("opening ltx file for restore", "level", info.Level, "min", info.MinTXID, "max", info.MaxTXID)
+	// Download files in parallel using the specified parallelism
+	parallelism := opt.Parallelism
+	if parallelism <= 0 {
+		parallelism = DefaultRestoreParallelism
+	}
 
-		// Add file to be compacted.
-		f, err := r.Client.OpenLTXFile(ctx, info.Level, info.MinTXID, info.MaxTXID, 0, 0)
-		if err != nil {
-			return fmt.Errorf("open ltx file: %w", err)
+	type downloadResult struct {
+		index  int
+		reader io.ReadCloser
+		err    error
+	}
+
+	// Create buffered channel for results
+	results := make(chan downloadResult, len(infos))
+
+	// Create semaphore to limit concurrent downloads
+	sem := make(chan struct{}, parallelism)
+
+	// Create context for cancellation on first error
+	downloadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Start parallel downloads
+	var wg sync.WaitGroup
+	for i, info := range infos {
+		wg.Add(1)
+		go func(idx int, fileInfo *ltx.FileInfo) {
+			defer wg.Done()
+
+			// Acquire semaphore
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-downloadCtx.Done():
+				results <- downloadResult{index: idx, err: downloadCtx.Err()}
+				return
+			}
+
+			r.Logger().Debug("downloading ltx file for restore",
+				"level", fileInfo.Level,
+				"min", fileInfo.MinTXID,
+				"max", fileInfo.MaxTXID)
+
+			// Download file
+			f, err := r.Client.OpenLTXFile(downloadCtx, fileInfo.Level, fileInfo.MinTXID, fileInfo.MaxTXID, 0, 0)
+			results <- downloadResult{
+				index:  idx,
+				reader: f,
+				err:    err,
+			}
+
+			// Cancel remaining downloads on error
+			if err != nil {
+				cancel()
+			}
+		}(i, info)
+	}
+
+	// Wait for all downloads to complete
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	// Collect results and maintain order
+	for result := range results {
+		if result.err != nil {
+			return fmt.Errorf("open ltx file: %w", result.err)
 		}
-		rdrs = append(rdrs, f)
+		rdrs[result.index] = result.reader
 	}
 
 	if len(rdrs) == 0 {
