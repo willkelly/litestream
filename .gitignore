@@ -15,3 +15,6 @@ CLAUDE.md
 
 # Binary
 bin/
+
+# Benchmark scripts
+benchmark_restore.sh
